@@ -31,6 +31,8 @@ pub struct HtmlExporter {
     class_prefix: String,
     /// Use semantic HTML5 elements (article, section, etc.)
     semantic_html: bool,
+    /// Whether raw HTML (`#+BEGIN_EXPORT html`, `@@html:...@@`, `:results html`) is emitted verbatim
+    allow_raw_html: bool,
     /// When true, the next paragraph should emit inline (no `<p>` tags)
     inline_paragraph: Cell<bool>,
     /// ATTR_HTML properties from the current paragraph, threaded to child link export
@@ -59,6 +61,7 @@ impl HtmlExporter {
             include_wrapper: false,
             class_prefix: "org-".to_string(),
             semantic_html: true,
+            allow_raw_html: true,
             inline_paragraph: Cell::new(false),
             current_attr_html: RefCell::new(None),
             last_src_results: RefCell::new(None),
@@ -82,6 +85,14 @@ impl HtmlExporter {
     /// Disable semantic HTML5 elements.
     pub fn without_semantic_html(mut self) -> Self {
         self.semantic_html = false;
+        self
+    }
+
+    /// Control whether raw HTML (`#+BEGIN_EXPORT html`, `@@html:...@@`, `:results html`)
+    /// is emitted verbatim. Defaults to `true`; set to `false` when rendering untrusted
+    /// user-authored Org documents.
+    pub fn with_allow_raw_html(mut self, allow: bool) -> Self {
+        self.allow_raw_html = allow;
         self
     }
 
@@ -223,29 +234,15 @@ impl HtmlExporter {
                         output.push_str(&escape_html(&unescape_org_markup(&raw[checkbox_skip..])));
                     }
                 } else if let Some(raw) = raw {
-                    // Interleave raw text with child objects using byte offsets
-                    let para_begin = node.standard_properties.begin;
-                    let mut last_pos = checkbox_skip; // skip past checkbox prefix if present
-                    for child in &node.children {
-                        let child_borrowed = child.borrow();
-                        let child_begin = child_borrowed.standard_properties.begin;
-                        let child_end = child_borrowed.standard_properties.end;
-                        let rel_begin = child_begin.saturating_sub(para_begin);
-                        let rel_end = child_end.saturating_sub(para_begin);
-                        // Emit plain text before this child
-                        if rel_begin > last_pos && rel_begin <= raw.len() {
-                            output.push_str(&escape_html(&unescape_org_markup(
-                                &raw[last_pos..rel_begin],
-                            )));
-                        }
-                        drop(child_borrowed);
-                        self.export_node(child, output, depth + 1)?;
-                        last_pos = rel_end.min(raw.len());
-                    }
-                    // Emit any trailing text after the last child
-                    if last_pos < raw.len() {
-                        output.push_str(&escape_html(&unescape_org_markup(&raw[last_pos..])));
-                    }
+                    self.export_inline_text_with_children(
+                        raw,
+                        node.standard_properties.begin,
+                        checkbox_skip,
+                        &node.children,
+                        output,
+                        depth,
+                        false,
+                    )?;
                 } else {
                     self.export_children(node, output, depth)?;
                 }
@@ -316,9 +313,31 @@ impl HtmlExporter {
                 output.push_str(&self.class_prefix);
                 output.push_str("quote\">\n");
                 if let Some(value) = node.properties.get_string("value") {
-                    output.push_str(&escape_html(&value));
+                    let inline_objs: Vec<Rc<RefCell<Node>>> = node
+                        .children
+                        .iter()
+                        .filter(|c| c.borrow().is_object())
+                        .cloned()
+                        .collect();
+                    let base = node
+                        .standard_properties
+                        .contents_begin
+                        .unwrap_or(node.standard_properties.begin);
+                    self.export_inline_text_with_children(
+                        value,
+                        base,
+                        0,
+                        &inline_objs,
+                        output,
+                        depth,
+                        false,
+                    )?;
                 }
-                self.export_children(node, output, depth)?;
+                for child in &node.children {
+                    if child.borrow().is_element() {
+                        self.export_node(child, output, depth + 1)?;
+                    }
+                }
                 output.push_str("</blockquote>\n");
             }
 
@@ -327,9 +346,31 @@ impl HtmlExporter {
                 output.push_str(&self.class_prefix);
                 output.push_str("center\" style=\"text-align: center;\">\n");
                 if let Some(value) = node.properties.get_string("value") {
-                    output.push_str(&escape_html(&value));
+                    let inline_objs: Vec<Rc<RefCell<Node>>> = node
+                        .children
+                        .iter()
+                        .filter(|c| c.borrow().is_object())
+                        .cloned()
+                        .collect();
+                    let base = node
+                        .standard_properties
+                        .contents_begin
+                        .unwrap_or(node.standard_properties.begin);
+                    self.export_inline_text_with_children(
+                        value,
+                        base,
+                        0,
+                        &inline_objs,
+                        output,
+                        depth,
+                        false,
+                    )?;
                 }
-                self.export_children(node, output, depth)?;
+                for child in &node.children {
+                    if child.borrow().is_element() {
+                        self.export_node(child, output, depth + 1)?;
+                    }
+                }
                 output.push_str("</div>\n");
             }
 
@@ -338,8 +379,25 @@ impl HtmlExporter {
                 output.push_str(&self.class_prefix);
                 output.push_str("verse\">\n");
                 if let Some(value) = node.properties.get_string("value") {
-                    // Preserve line breaks in verse
-                    output.push_str(&escape_html(&value).replace('\n', "<br>\n"));
+                    let inline_objs: Vec<Rc<RefCell<Node>>> = node
+                        .children
+                        .iter()
+                        .filter(|c| c.borrow().is_object())
+                        .cloned()
+                        .collect();
+                    let base = node
+                        .standard_properties
+                        .contents_begin
+                        .unwrap_or(node.standard_properties.begin);
+                    self.export_inline_text_with_children(
+                        value,
+                        base,
+                        0,
+                        &inline_objs,
+                        output,
+                        depth,
+                        true,
+                    )?;
                 }
                 output.push_str("</p>\n");
             }
@@ -460,11 +518,17 @@ impl HtmlExporter {
 
             Element::ExportBlock => {
                 // Check if it's an HTML export block
-                if let Some(backend) = node.properties.get_string("type") {
-                    if backend.to_uppercase() == "HTML" {
-                        // Include raw HTML
-                        if let Some(value) = node.properties.get_string("value") {
-                            output.push_str(&value);
+                if self.allow_raw_html {
+                    let backend = node
+                        .properties
+                        .get_string("type")
+                        .or_else(|| node.properties.get_string("parameters"));
+                    if let Some(backend) = backend {
+                        if backend.trim().eq_ignore_ascii_case("HTML") {
+                            // Include raw HTML
+                            if let Some(value) = node.properties.get_string("value") {
+                                output.push_str(value);
+                            }
                         }
                     }
                 }
@@ -564,9 +628,28 @@ impl HtmlExporter {
             output.push_str("]</span> ");
         }
 
-        // Title
+        // Title (interleaving any inline objects parsed from the headline text)
         if let Some(title) = node.properties.get_string("title") {
-            output.push_str(&escape_html(&title));
+            let inline_objs: Vec<Rc<RefCell<Node>>> = node
+                .children
+                .iter()
+                .filter(|c| c.borrow().is_object())
+                .cloned()
+                .collect();
+            if inline_objs.is_empty() {
+                output.push_str(&escape_html(&unescape_org_markup(title)));
+            } else {
+                let base = node.standard_properties.contents_begin.unwrap_or(0);
+                self.export_inline_text_with_children(
+                    title,
+                    base,
+                    0,
+                    &inline_objs,
+                    output,
+                    depth,
+                    false,
+                )?;
+            }
         }
 
         // Tags
@@ -588,8 +671,13 @@ impl HtmlExporter {
 
         output.push_str(&format!("</h{}>\n", h_level));
 
-        // Export children (planning, property drawer, body content)
-        self.export_children(node, output, depth)?;
+        // Export block-level element children (planning, property drawer, body content);
+        // inline title objects were already emitted inside the heading tag above.
+        for child in &node.children {
+            if child.borrow().is_element() {
+                self.export_node(child, output, depth + 1)?;
+            }
+        }
 
         Ok(())
     }
@@ -743,7 +831,7 @@ impl HtmlExporter {
             .borrow_mut()
             .take()
             .unwrap_or_default();
-        let is_html = results_type.contains("html");
+        let is_html = self.allow_raw_html && results_type.contains("html");
         let is_table = results_type.contains("table");
         // Also auto-detect org table format: lines starting with "|"
         let looks_like_org_table = stripped
@@ -891,37 +979,25 @@ impl HtmlExporter {
         match object {
             Object::Bold => {
                 output.push_str("<strong>");
-                if let Some(content) = node.properties.get_string("content") {
-                    output.push_str(&escape_html(&content));
-                }
-                self.export_children(node, output, 0)?;
+                self.export_emphasis_contents(node, output)?;
                 output.push_str("</strong>");
             }
 
             Object::Italic => {
                 output.push_str("<em>");
-                if let Some(content) = node.properties.get_string("content") {
-                    output.push_str(&escape_html(&content));
-                }
-                self.export_children(node, output, 0)?;
+                self.export_emphasis_contents(node, output)?;
                 output.push_str("</em>");
             }
 
             Object::Underline => {
                 output.push_str("<u>");
-                if let Some(content) = node.properties.get_string("content") {
-                    output.push_str(&escape_html(&content));
-                }
-                self.export_children(node, output, 0)?;
+                self.export_emphasis_contents(node, output)?;
                 output.push_str("</u>");
             }
 
             Object::StrikeThrough => {
                 output.push_str("<del>");
-                if let Some(content) = node.properties.get_string("content") {
-                    output.push_str(&escape_html(&content));
-                }
-                self.export_children(node, output, 0)?;
+                self.export_emphasis_contents(node, output)?;
                 output.push_str("</del>");
             }
 
@@ -1033,11 +1109,13 @@ impl HtmlExporter {
             }
 
             Object::ExportSnippet => {
-                // Only render if backend is html
-                if let Some(backend) = node.properties.get_string("back-end") {
-                    if backend.to_lowercase() == "html" {
-                        if let Some(value) = node.properties.get_string("value") {
-                            output.push_str(&value); // Raw HTML, don't escape
+                // Only render if backend is html and raw HTML is allowed
+                if self.allow_raw_html {
+                    if let Some(backend) = node.properties.get_string("back-end") {
+                        if backend.to_lowercase() == "html" {
+                            if let Some(value) = node.properties.get_string("value") {
+                                output.push_str(value); // Raw HTML, don't escape
+                            }
                         }
                     }
                 }
@@ -1086,7 +1164,21 @@ impl HtmlExporter {
                 output.push_str(tag);
                 output.push_str(">");
                 if let Some(value) = node.properties.get_string("value") {
-                    output.push_str(&escape_html(&value));
+                    let base = node
+                        .standard_properties
+                        .contents_begin
+                        .unwrap_or(node.standard_properties.begin);
+                    self.export_inline_text_with_children(
+                        value,
+                        base,
+                        0,
+                        &node.children,
+                        output,
+                        0,
+                        false,
+                    )?;
+                } else {
+                    self.export_children(node, output, 0)?;
                 }
                 output.push_str("</");
                 output.push_str(tag);
@@ -1157,11 +1249,119 @@ impl HtmlExporter {
             output.push_str(&escape_html(&href));
             output.push_str("\">");
             if let Some(desc) = description {
-                output.push_str(&escape_html(&desc));
+                if node.children.is_empty() {
+                    output.push_str(&escape_html(&unescape_org_markup(desc)));
+                } else {
+                    let base = node.standard_properties.contents_begin.unwrap_or(0);
+                    self.export_inline_text_with_children(
+                        desc,
+                        base,
+                        0,
+                        &node.children,
+                        output,
+                        0,
+                        false,
+                    )?;
+                }
             } else if let Some(path) = node.properties.get_string("path") {
-                output.push_str(&escape_html(&path));
+                output.push_str(&escape_html(path));
             }
             output.push_str("</a>");
+        }
+
+        Ok(())
+    }
+
+    /// Export the contents of a recursive emphasis object (`Bold`, `Italic`, `Underline`,
+    /// `StrikeThrough`), interleaving plain text with nested inline children when present.
+    fn export_emphasis_contents(
+        &self,
+        node: &Node,
+        output: &mut String,
+    ) -> Result<(), ExportError> {
+        if let Some(content) = node.properties.get_string("content") {
+            if node.children.is_empty() {
+                output.push_str(&escape_html(&unescape_org_markup(content)));
+            } else {
+                let base = node
+                    .standard_properties
+                    .contents_begin
+                    .unwrap_or(node.standard_properties.begin + 1);
+                self.export_inline_text_with_children(
+                    content,
+                    base,
+                    0,
+                    &node.children,
+                    output,
+                    0,
+                    false,
+                )?;
+            }
+        } else {
+            self.export_children(node, output, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Interleave `raw` text (starting at `base_begin`) with inline child object nodes sorted
+    /// monotonically by `begin` byte offset, never rewinding or duplicating text.
+    #[allow(clippy::too_many_arguments)]
+    fn export_inline_text_with_children(
+        &self,
+        raw: &str,
+        base_begin: usize,
+        start_rel: usize,
+        children: &[Rc<RefCell<Node>>],
+        output: &mut String,
+        depth: usize,
+        preserve_newlines: bool,
+    ) -> Result<(), ExportError> {
+        let emit_plain = |seg: &str, out: &mut String| {
+            let escaped = escape_html(&unescape_org_markup(seg));
+            if preserve_newlines {
+                out.push_str(&escaped.replace('\n', "<br>\n"));
+            } else {
+                out.push_str(&escaped);
+            }
+        };
+
+        if children.is_empty() {
+            if start_rel < raw.len() {
+                emit_plain(&raw[start_rel..], output);
+            }
+            return Ok(());
+        }
+
+        // Sort child indices by (begin, end) so even manually constructed ASTs never rewind.
+        let mut order: Vec<(usize, usize, usize)> = children
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let b = c.borrow();
+                (b.standard_properties.begin, b.standard_properties.end, idx)
+            })
+            .collect();
+        order.sort_by_key(|&(begin, end, idx)| (begin, end, idx));
+
+        let mut last_pos = start_rel.min(raw.len());
+        for (child_begin, child_end, idx) in order {
+            if child_begin < base_begin {
+                continue;
+            }
+            let rel_begin = child_begin - base_begin;
+            let rel_end = child_end.saturating_sub(base_begin);
+            if rel_begin < last_pos || rel_begin > raw.len() || rel_end > raw.len() {
+                continue;
+            }
+            if rel_begin > last_pos {
+                emit_plain(&raw[last_pos..rel_begin], output);
+            }
+            self.export_node(&children[idx], output, depth + 1)?;
+            last_pos = rel_end;
+        }
+
+        if last_pos < raw.len() {
+            emit_plain(&raw[last_pos..], output);
         }
 
         Ok(())
@@ -2219,6 +2419,163 @@ mod tests {
             html.contains("[bracket]"),
             "Fixed-width should strip bracket escapes, got: {}",
             html
+        );
+    }
+
+    #[test]
+    fn test_export_verbatim_before_links_does_not_duplicate_or_leak() {
+        let mut parser = Parser::new().unwrap();
+        let src = "- =flask-tree= / =flask-tree-spiral= — live recipes ([[doc:defmaterial]] + [[doc:ui/panel]]).\n\nRun =(audit-tree :a :b)= (backed by [[doc:slice/analyze]]) or =(compare-tree-layouts)= (backed by [[doc:slice/compare]]).\n";
+        let ast = parser.parse(src).unwrap();
+        let html = HtmlExporter::new().export(&ast).unwrap();
+
+        assert!(
+            !html.contains("[[doc:"),
+            "raw link leaked into HTML:\n{html}"
+        );
+        assert_eq!(
+            html.matches("live recipes").count(),
+            1,
+            "paragraph duplicated text:\n{html}"
+        );
+        assert_eq!(
+            html.matches("(compare-tree-layouts)").count(),
+            1,
+            "second paragraph duplicated text:\n{html}"
+        );
+        assert!(html.contains("<code class=\"org-verbatim\">flask-tree</code> / <code class=\"org-verbatim\">flask-tree-spiral</code>"), "{html}");
+        assert!(html.contains("<a href=\"doc:defmaterial\">doc:defmaterial</a>"), "{html}");
+        assert!(html.contains("<a href=\"doc:ui/panel\">doc:ui/panel</a>"), "{html}");
+        assert!(html.contains("<code class=\"org-verbatim\">(audit-tree :a :b)</code>"), "{html}");
+        assert!(html.contains("<code class=\"org-verbatim\">(compare-tree-layouts)</code>"), "{html}");
+    }
+
+    #[test]
+    fn test_export_multiword_and_punctuation_adjacent_emphasis() {
+        let mut parser = Parser::new().unwrap();
+        let src = concat!(
+            "Both presets seat Tier 0 at =z-first-tier = 32.6 mm= above the dome (=Ø 42.5 mm=, 24.2 mm apex).\n\n",
+            "Use *Download Models* (and editor *Export STL / 3MF*) with *Raft = OFF* and *Supports = OFF*.\n\n",
+            "Baseline (=saturn-4-ultra-16k= + =cast-true-blue=), (~@melgray/casting-flasks~), ~meta constraint~, /Edit metadata/, and so we *can*.\n\n",
+            "False-positive guards: 23/23 routed/pig, Cu/Sn, foo_bar_baz, ~80 °F, 2*3*4.\n"
+        );
+        let ast = parser.parse(src).unwrap();
+        let html = HtmlExporter::new().export(&ast).unwrap();
+
+        for expected in [
+            "<code class=\"org-verbatim\">z-first-tier = 32.6 mm</code>",
+            "(<code class=\"org-verbatim\">Ø 42.5 mm</code>, 24.2 mm apex)",
+            "<strong>Download Models</strong>",
+            "(and editor <strong>Export STL / 3MF</strong>)",
+            "<strong>Raft = OFF</strong>",
+            "<strong>Supports = OFF</strong>",
+            "(<code class=\"org-verbatim\">saturn-4-ultra-16k</code> + <code class=\"org-verbatim\">cast-true-blue</code>)",
+            "(<code>@melgray/casting-flasks</code>)",
+            "<code>meta constraint</code>",
+            "<em>Edit metadata</em>",
+            "<strong>can</strong>.",
+            "23/23 routed/pig",
+            "Cu/Sn",
+            "foo_bar_baz",
+            "~80 °F",
+            "2*3*4",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in:\n{html}");
+        }
+    }
+
+    #[test]
+    fn test_export_verbatim_suppresses_links_and_supports_nested_bold() {
+        let mut parser = Parser::new().unwrap();
+        let src = concat!(
+            "Literal link syntax: =[[doc:symbol]]= and =[[embed:@u/p/s?view=iso]]=.\n\n",
+            "Nested bold: *Use =README.org= and [[https://orgmode.org][Org]] here*.\n\n",
+            "Escaped: \\*not bold\\* and \\=not verbatim\\=.\n"
+        );
+        let ast = parser.parse(src).unwrap();
+        let html = HtmlExporter::new().export(&ast).unwrap();
+
+        assert!(html.contains("<code class=\"org-verbatim\">[[doc:symbol]]</code>"), "{html}");
+        assert!(html.contains("<code class=\"org-verbatim\">[[embed:@u/p/s?view=iso]]</code>"), "{html}");
+        assert!(
+            html.contains("<strong>Use <code class=\"org-verbatim\">README.org</code> and <a href=\"https://orgmode.org\">Org</a> here</strong>"),
+            "{html}"
+        );
+        assert!(html.contains("Escaped: *not bold* and =not verbatim=."), "{html}");
+    }
+
+    #[test]
+    fn test_export_inline_markup_in_table_cells_headlines_and_quotes() {
+        let mut parser = Parser::new().unwrap();
+        let src = concat!(
+            "* Section with [[https://orgmode.org][Org]] and =verbatim=\n\n",
+            "| Tree | Scenes | Notes |\n",
+            "|------+--------+-------|\n",
+            "| *Primary (High Yield)* | =sprue-tree= / =flask-tree= | See [[doc:defmaterial]] (=step-z= 7.9 mm) |\n\n",
+            "#+BEGIN_QUOTE\n",
+            "Keep *bold* and =verbatim= inside quotes.\n",
+            "#+END_QUOTE\n"
+        );
+        let ast = parser.parse(src).unwrap();
+        let html = HtmlExporter::new().export(&ast).unwrap();
+
+        assert!(
+            html.contains("<h1 class=\"org-headline\">Section with <a href=\"https://orgmode.org\">Org</a> and <code class=\"org-verbatim\">verbatim</code></h1>"),
+            "headline inline export failed:\n{html}"
+        );
+        assert_eq!(
+            html.matches("https://orgmode.org").count(),
+            1,
+            "headline inline link must not be duplicated outside heading tag:\n{html}"
+        );
+        assert!(
+            html.contains("<td><strong>Primary (High Yield)</strong></td>"),
+            "table bold failed:\n{html}"
+        );
+        assert!(
+            html.contains("<td><code class=\"org-verbatim\">sprue-tree</code> / <code class=\"org-verbatim\">flask-tree</code></td>"),
+            "table verbatim failed:\n{html}"
+        );
+        assert!(
+            html.contains("<td>See <a href=\"doc:defmaterial\">doc:defmaterial</a> (<code class=\"org-verbatim\">step-z</code> 7.9 mm)</td>"),
+            "table link + paren verbatim failed:\n{html}"
+        );
+        assert!(
+            html.contains("Keep <strong>bold</strong> and <code class=\"org-verbatim\">verbatim</code> inside quotes."),
+            "quote inline markup failed:\n{html}"
+        );
+    }
+
+    #[test]
+    fn test_export_with_allow_raw_html_false_sanitizes_raw_blocks() {
+        let mut parser = Parser::new().unwrap();
+        let src = concat!(
+            "* Untrusted\n\n",
+            "#+BEGIN_EXPORT html\n",
+            "<script>alert(1)</script>\n",
+            "#+END_EXPORT\n\n",
+            "#+BEGIN_SRC python :results output html\n",
+            "print(\"<script>x</script>\")\n",
+            "#+END_SRC\n\n",
+            "#+RESULTS:\n",
+            ": <script>x</script>\n"
+        );
+        let ast = parser.parse(src).unwrap();
+
+        let sanitized = HtmlExporter::new().with_allow_raw_html(false).export(&ast).unwrap();
+        assert!(
+            !sanitized.contains("<script>"),
+            "sanitized exporter must never emit raw <script>:\n{sanitized}"
+        );
+        assert!(
+            sanitized.contains("&lt;script&gt;x&lt;/script&gt;"),
+            "results html should fall back to escaped stdout when raw html is disallowed:\n{sanitized}"
+        );
+
+        let trusted = HtmlExporter::new().export(&ast).unwrap();
+        assert!(
+            trusted.contains("<script>alert(1)</script>") && trusted.contains("<script>x</script>"),
+            "default exporter preserves raw HTML export blocks:\n{trusted}"
         );
     }
 }

@@ -405,9 +405,10 @@ impl Parser {
         Ok(Some(Rc::new(RefCell::new(headline))))
     }
 
-    /// Parse the headline item to extract TODO keyword, priority, and title
+    /// Parse the headline item to extract TODO keyword, priority, title, and inline title objects
     fn parse_headline_item(&self, item_node: &TSNode, source: &str, headline: &mut Node) {
         let mut title_parts: Vec<String> = Vec::new();
+        let mut title_span: Option<(usize, usize)> = None;
         let mut todo_keyword: Option<String> = None;
         let mut priority: Option<char> = None;
 
@@ -426,6 +427,10 @@ impl Parser {
                         todo_keyword = Some(text.clone());
                     } else if !text.is_empty() {
                         title_parts.push(text);
+                        title_span = Some(match title_span {
+                            None => (child.start_byte(), child.end_byte()),
+                            Some((s, _)) => (s, child.end_byte()),
+                        });
                     }
                     first_word = false;
                 }
@@ -436,8 +441,22 @@ impl Parser {
             }
         }
 
-        let title = title_parts.join(" ");
+        let (title, title_begin) = if let Some((start, end)) = title_span {
+            let raw_slice = &source[start..end];
+            let trimmed_start = raw_slice.trim_start();
+            let lead_ws = raw_slice.len() - trimmed_start.len();
+            let trimmed = trimmed_start.trim_end();
+            (trimmed.to_string(), start + lead_ws)
+        } else {
+            (title_parts.join(" "), item_node.start_byte())
+        };
         headline.properties.set_string("title", &title);
+        headline.standard_properties.contents_begin = Some(title_begin);
+        headline.standard_properties.contents_end = Some(title_begin + title.len());
+
+        for child in parse_inline_objects_from_text(&title, title_begin, true, 0) {
+            headline.add_child(child);
+        }
 
         if let Some(todo) = todo_keyword {
             headline.properties.set_string("todo-keyword", &todo);
@@ -720,302 +739,17 @@ impl Parser {
 
         let para = Rc::new(RefCell::new(para));
 
-        // Parse inline objects (bold, italic, links, etc.)
-        // First, scan the raw text for [[...]] links (tree-sitter splits these across
-        // multiple expr nodes when descriptions contain spaces).
-        // Then parse expr-based markup, skipping byte ranges already covered by links.
-        //
-        // When ATTR_HTML directives were stripped, link byte offsets must use
-        // content_start as the base (not the tree-sitter node start) so they
-        // align with the trimmed raw-value.
-        let link_nodes = self.parse_all_links_from_text(&text, ts_node, content_start)?;
-        let link_ranges: Vec<(usize, usize)> = link_nodes
-            .iter()
-            .map(|n| {
-                let b = n.borrow();
-                (b.standard_properties.begin, b.standard_properties.end)
-            })
-            .collect();
-        for link in link_nodes {
-            para.borrow_mut().add_child(link);
+        // Parse inline objects (verbatim, code, links, bold, italic, underline, strike)
+        // in a single left-to-right pass so children are strictly ordered by byte offset,
+        // verbatim/code spans stay opaque to `[[...]]` link scanning, and multi-word or
+        // punctuation-adjacent emphasis (`*Download Models*`, `(=saturn-4-ultra-16k=`) works.
+        if !text.trim_start().starts_with("#+RESULTS:") {
+            for obj in parse_inline_objects_from_text(&text, content_start, true, 0) {
+                para.borrow_mut().add_child(obj);
+            }
         }
-
-        self.parse_inline_objects_excluding(ts_node, source, &para, &link_ranges)?;
 
         Ok(Some(para))
-    }
-
-    /// Parse inline objects, skipping expr nodes whose byte ranges overlap
-    /// with already-parsed regions (e.g. links extracted from raw text).
-    fn parse_inline_objects_excluding(
-        &self,
-        ts_node: &TSNode,
-        source: &str,
-        parent: &Rc<RefCell<Node>>,
-        exclude_ranges: &[(usize, usize)],
-    ) -> Result<()> {
-        let mut cursor = ts_node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.kind() == "expr" {
-                    let child_start = child.start_byte();
-                    let child_end = child.end_byte();
-
-                    // Skip expr nodes that overlap with already-parsed link ranges
-                    let overlaps = exclude_ranges
-                        .iter()
-                        .any(|&(rs, re)| child_start < re && child_end > rs);
-
-                    if !overlaps {
-                        let objects = self.parse_expr_for_objects(&child, source)?;
-                        for obj in objects {
-                            parent.borrow_mut().add_child(obj);
-                        }
-                    }
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Parse an expr node to detect inline objects.
-    /// Returns a Vec because a single expr node may contain multiple links
-    /// interspersed with plain text.
-    fn parse_expr_for_objects(
-        &self,
-        ts_node: &TSNode,
-        source: &str,
-    ) -> Result<Vec<Rc<RefCell<Node>>>> {
-        let mut cursor = ts_node.walk();
-        if cursor.goto_first_child() {
-            let first_child = cursor.node();
-            let marker = first_child.kind();
-
-            // Check for markup markers — only if both open and close markers exist
-            match marker {
-                "*" => {
-                    if let Some((content, begin, end)) =
-                        self.extract_markup_content(ts_node, source)
-                    {
-                        let mut bold =
-                            Node::object(Object::Bold, StandardProperties::new(begin, end));
-                        bold.properties.set_string("content", &content);
-                        return Ok(vec![Rc::new(RefCell::new(bold))]);
-                    }
-                }
-                "/" => {
-                    if let Some((content, begin, end)) =
-                        self.extract_markup_content(ts_node, source)
-                    {
-                        let mut italic =
-                            Node::object(Object::Italic, StandardProperties::new(begin, end));
-                        italic.properties.set_string("content", &content);
-                        return Ok(vec![Rc::new(RefCell::new(italic))]);
-                    }
-                }
-                "_" => {
-                    if let Some((content, begin, end)) =
-                        self.extract_markup_content(ts_node, source)
-                    {
-                        let mut underline =
-                            Node::object(Object::Underline, StandardProperties::new(begin, end));
-                        underline.properties.set_string("content", &content);
-                        return Ok(vec![Rc::new(RefCell::new(underline))]);
-                    }
-                }
-                "+" => {
-                    if let Some((content, begin, end)) =
-                        self.extract_markup_content(ts_node, source)
-                    {
-                        let mut strike = Node::object(
-                            Object::StrikeThrough,
-                            StandardProperties::new(begin, end),
-                        );
-                        strike.properties.set_string("content", &content);
-                        return Ok(vec![Rc::new(RefCell::new(strike))]);
-                    }
-                }
-                "~" => {
-                    if let Some((content, begin, end)) =
-                        self.extract_markup_content(ts_node, source)
-                    {
-                        let mut code =
-                            Node::object(Object::Code, StandardProperties::new(begin, end));
-                        code.properties.set_string("value", &content);
-                        return Ok(vec![Rc::new(RefCell::new(code))]);
-                    }
-                }
-                "=" => {
-                    if let Some((content, begin, end)) =
-                        self.extract_markup_content(ts_node, source)
-                    {
-                        let mut verbatim =
-                            Node::object(Object::Verbatim, StandardProperties::new(begin, end));
-                        verbatim.properties.set_string("value", &content);
-                        return Ok(vec![Rc::new(RefCell::new(verbatim))]);
-                    }
-                }
-                "[" => {
-                    // Could be link [[url][desc]] or other bracket construct.
-                    // An expr node may contain multiple links, so parse them all.
-                    let full_text = self.get_text(ts_node, source);
-                    if full_text.starts_with("[[") {
-                        return self.parse_all_links_from_text(
-                            &full_text,
-                            ts_node,
-                            ts_node.start_byte(),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(vec![])
-    }
-
-    /// Extract content and byte range from markup (between opening and closing markers).
-    ///
-    /// Returns `Some((content_text, markup_start_byte, markup_end_byte))` where the
-    /// byte range covers the full markup including markers (e.g. `=text=`),
-    /// excluding any trailing characters the expr node may include.
-    /// Returns `None` if no valid matching markers are found.
-    fn extract_markup_content(
-        &self,
-        ts_node: &TSNode,
-        source: &str,
-    ) -> Option<(String, usize, usize)> {
-        let child_count = ts_node.child_count();
-        if child_count >= 2 {
-            let first_child = ts_node.child(0).unwrap();
-            let marker_kind = first_child.kind();
-            // Find the last child that matches the opening marker kind
-            for i in (1..child_count).rev() {
-                if let Some(child) = ts_node.child(i as u32) {
-                    if child.kind() == marker_kind {
-                        let content_start = first_child.end_byte();
-                        let content_end = child.start_byte();
-                        let markup_start = first_child.start_byte();
-                        let markup_end = child.end_byte();
-                        if content_end > content_start && content_end <= source.len() {
-                            let content = source[content_start..content_end].to_string();
-                            return Some((content, markup_start, markup_end));
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        // Fallback: try simple first/last char stripping
-        let text = self.get_text(ts_node, source);
-        let start = ts_node.start_byte();
-        let end = ts_node.end_byte();
-        if text.len() >= 2 {
-            let bytes = text.as_bytes();
-            if bytes[0] == bytes[bytes.len() - 1]
-                && matches!(bytes[0], b'*' | b'/' | b'_' | b'+' | b'~' | b'=')
-            {
-                return Some((text[1..text.len() - 1].to_string(), start, end));
-            }
-        }
-        None
-    }
-
-    /// Parse a link from text.
-    /// Extracts the first `[[path][description]]` or `[[path]]` from the text,
-    /// rather than assuming the entire text is a single link.
-    fn parse_link_from_text(
-        &self,
-        text: &str,
-        ts_node: &TSNode,
-    ) -> Result<Option<Rc<RefCell<Node>>>> {
-        // Find the closing ]]` for the first `[[`
-        if !text.starts_with("[[") {
-            return Ok(None);
-        }
-
-        // Find the first `]]` — this closes the link started by the leading `[[`
-        let close = match text.find("]]") {
-            Some(pos) => pos,
-            None => return Ok(None),
-        };
-
-        let link_text = &text[..close + 2]; // e.g. "[[url][desc]]"
-        let inner = &text[2..close]; // e.g. "url][desc"
-
-        let start_byte = ts_node.start_byte();
-        let end_byte = start_byte + link_text.len();
-
-        let mut link = Node::object(Object::Link, StandardProperties::new(start_byte, end_byte));
-
-        link.properties.set_string("raw-link", link_text);
-
-        if let Some(sep) = inner.find("][") {
-            let path = &inner[..sep];
-            let desc = &inner[sep + 2..];
-            link.properties.set_string("path", path);
-            link.properties.set_string("description", desc);
-            link.properties.set_string("format", "bracket");
-        } else {
-            link.properties.set_string("path", inner);
-            link.properties.set_string("format", "bracket");
-        }
-
-        // Detect link type
-        if inner.contains("://") {
-            link.properties.set_string("type", "url");
-        } else if inner.starts_with("file:") {
-            link.properties.set_string("type", "file");
-        } else if inner.starts_with("#") {
-            link.properties.set_string("type", "custom-id");
-        } else if inner.starts_with("id:") {
-            link.properties.set_string("type", "id");
-        } else {
-            link.properties.set_string("type", "fuzzy");
-        }
-
-        Ok(Some(Rc::new(RefCell::new(link))))
-    }
-
-    /// Parse all `[[...]]` links from an expr node's text.
-    /// Plain text between links is handled by the export layer via byte offsets.
-    fn parse_all_links_from_text(
-        &self,
-        text: &str,
-        ts_node: &TSNode,
-        base_byte: usize,
-    ) -> Result<Vec<Rc<RefCell<Node>>>> {
-        let mut results = Vec::new();
-        let mut pos = 0;
-
-        while pos < text.len() {
-            if let Some(link_start) = text[pos..].find("[[") {
-                let abs_start = pos + link_start;
-
-                // Find the closing `]]`
-                if let Some(close_offset) = text[abs_start..].find("]]") {
-                    let abs_close = abs_start + close_offset + 2;
-                    let link_slice = &text[abs_start..abs_close];
-
-                    if let Ok(Some(link_node)) = self.parse_link_from_text(link_slice, ts_node) {
-                        // Fix byte range to actual position within the expr node
-                        link_node.borrow_mut().standard_properties.begin = base_byte + abs_start;
-                        link_node.borrow_mut().standard_properties.end = base_byte + abs_close;
-                        results.push(link_node);
-                    }
-                    pos = abs_close;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        Ok(results)
     }
 
     /// Parse a list
@@ -1242,26 +976,41 @@ impl Parser {
         Ok(Some(row))
     }
 
-    /// Parse a table cell
+    /// Parse a table cell with inline objects
     fn parse_table_cell(
         &self,
         ts_node: &TSNode,
         source: &str,
         is_header: bool,
     ) -> Result<Option<Rc<RefCell<Node>>>> {
-        let mut cell = Node::object(
-            Object::TableCell,
-            StandardProperties::new(ts_node.start_byte(), ts_node.end_byte()),
-        );
-        cell.properties
-            .set_string("cell-type", if is_header { "header" } else { "data" });
+        let cell_start = ts_node.start_byte();
+        let cell_end = ts_node.end_byte();
 
         // Extract the cell text content, stripping leading pipe and trimming whitespace
         let raw = self.get_text(ts_node, source);
-        let text = raw.strip_prefix('|').unwrap_or(&raw).trim().to_string();
-        cell.properties.set_string("value", &text);
+        let after_pipe = raw.strip_prefix('|').unwrap_or(&raw);
+        let pipe_skip = raw.len() - after_pipe.len();
+        let trimmed_start = after_pipe.trim_start();
+        let lead_ws = after_pipe.len() - trimmed_start.len();
+        let text = trimmed_start.trim_end();
+        let content_begin = cell_start + pipe_skip + lead_ws;
+        let content_end = content_begin + text.len();
 
-        Ok(Some(Rc::new(RefCell::new(cell))))
+        let mut std_props = StandardProperties::new(cell_start, cell_end);
+        std_props.contents_begin = Some(content_begin);
+        std_props.contents_end = Some(content_end);
+
+        let mut cell = Node::object(Object::TableCell, std_props);
+        cell.properties
+            .set_string("cell-type", if is_header { "header" } else { "data" });
+        cell.properties.set_string("value", text);
+
+        let cell = Rc::new(RefCell::new(cell));
+        for child in parse_inline_objects_from_text(text, content_begin, true, 0) {
+            cell.borrow_mut().add_child(child);
+        }
+
+        Ok(Some(cell))
     }
 
     /// Parse a block (src, example, quote, etc.)
@@ -1370,12 +1119,28 @@ impl Parser {
         }
 
         // Get contents
+        let mut inline_children: Vec<Rc<RefCell<Node>>> = Vec::new();
         if let Some(contents_node) = ts_node.child_by_field_name("contents") {
             let contents = self.get_text(&contents_node, source);
+            let contents_start = contents_node.start_byte();
+            let contents_end = contents_node.end_byte();
             block.properties.set_string("value", &contents);
+            if matches!(
+                element_type,
+                Element::QuoteBlock | Element::CenterBlock | Element::VerseBlock
+            ) {
+                block.standard_properties.contents_begin = Some(contents_start);
+                block.standard_properties.contents_end = Some(contents_end);
+                inline_children = parse_inline_objects_from_text(&contents, contents_start, true, 0);
+            }
         }
 
-        Ok(Some(Rc::new(RefCell::new(block))))
+        let block_rc = Rc::new(RefCell::new(block));
+        for child in inline_children {
+            block_rc.borrow_mut().add_child(child);
+        }
+
+        Ok(Some(block_rc))
     }
 
     /// Parse org-babel header arguments from a parameter string like ":results output html :exports code :var x=data"
@@ -1514,6 +1279,273 @@ impl Default for Parser {
     fn default() -> Self {
         Self::new().expect("Failed to create parser")
     }
+}
+
+/// Org-mode emphasis PRE boundary (matches Emacs `org-emphasis-regexp-components`).
+fn is_org_pre(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, '-' | '(' | '{' | '\'' | '"' | '—' | '–'),
+    }
+}
+
+/// Org-mode emphasis POST boundary (matches Emacs `org-emphasis-regexp-components`).
+fn is_org_post(next: Option<char>) -> bool {
+    match next {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '-' | '.'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '\''
+                        | ')'
+                        | '}'
+                        | '['
+                        | '"'
+                        | '—'
+                        | '–'
+                )
+        }
+    }
+}
+
+fn is_org_emphasis_marker(c: char) -> bool {
+    matches!(c, '*' | '/' | '_' | '+' | '~' | '=')
+}
+
+fn is_verbatim_marker(c: char) -> bool {
+    matches!(c, '=' | '~')
+}
+
+/// Find the byte offset immediately after the closing `]]` of an Org bracket link starting at
+/// `start`, rejecting empty links, nested `[[`, or blank lines.
+fn find_org_link_end(text: &str, start: usize) -> Option<usize> {
+    if !text[start..].starts_with("[[") {
+        return None;
+    }
+    let after = &text[start + 2..];
+    let close_rel = after.find("]]")?;
+    let inner = &after[..close_rel];
+    if inner.trim().is_empty() || inner.contains("[[") || inner.contains("\n\n") {
+        return None;
+    }
+    Some(start + 2 + close_rel + 2)
+}
+
+/// Find the closing byte offset of an Org emphasis span starting at `open_idx` (pointing to
+/// `marker`), enforcing Org PRE/BORDER/POST rules and never crossing blank lines.
+///
+/// For non-verbatim emphasis (`*`, `/`, `_`, `+`), scans past nested `[[...]]` links and
+/// `=...=` / `~...~` spans so a delimiter inside a link URL or code span cannot prematurely
+/// close the outer emphasis.
+fn find_org_emphasis_close(text: &str, open_idx: usize, marker: char) -> Option<usize> {
+    let after_open = open_idx + marker.len_utf8();
+    let first_ch = text[after_open..].chars().next()?;
+    if first_ch.is_whitespace() {
+        return None;
+    }
+
+    let is_verbatim = is_verbatim_marker(marker);
+    let bytes = text.as_bytes();
+    let mut i = after_open;
+    let mut prev_ch: Option<char> = None;
+
+    while i < text.len() {
+        if bytes[i] == b'\n' {
+            let after_nl = &text[i + 1..];
+            if after_nl.starts_with('\n') || after_nl.starts_with("\r\n") {
+                return None;
+            }
+        }
+
+        if !is_verbatim {
+            if text[i..].starts_with("[[") {
+                if let Some(link_end) = find_org_link_end(text, i) {
+                    prev_ch = text[..link_end].chars().next_back();
+                    i = link_end;
+                    continue;
+                }
+            }
+            let ch_here = text[i..].chars().next().unwrap();
+            if is_verbatim_marker(ch_here) && is_org_pre(prev_ch) {
+                if let Some(v_close) = find_org_emphasis_close(text, i, ch_here) {
+                    prev_ch = Some(ch_here);
+                    i = v_close + ch_here.len_utf8();
+                    continue;
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        let next_idx = i + ch.len_utf8();
+
+        if ch == marker && i > after_open {
+            let border_ok = prev_ch.is_some_and(|p| !p.is_whitespace());
+            let next_ch = text[next_idx..].chars().next();
+            if border_ok && is_org_post(next_ch) {
+                return Some(i);
+            }
+        }
+
+        prev_ch = Some(ch);
+        i = next_idx;
+    }
+
+    None
+}
+
+fn set_link_type(link: &mut Node, path: &str) {
+    if path.contains("://") {
+        link.properties.set_string("type", "url");
+    } else if path.starts_with("file:") {
+        link.properties.set_string("type", "file");
+    } else if path.starts_with('#') {
+        link.properties.set_string("type", "custom-id");
+    } else if path.starts_with("id:") {
+        link.properties.set_string("type", "id");
+    } else {
+        link.properties.set_string("type", "fuzzy");
+    }
+}
+
+/// Parse inline Org objects (`=verbatim=`, `~code~`, `*bold*`, `/italic/`, `_underline_`,
+/// `+strike+`, `[[links]]`) from `text` in strictly ascending byte order.
+fn parse_inline_objects_from_text(
+    text: &str,
+    base_byte: usize,
+    allow_links: bool,
+    depth: u8,
+) -> Vec<Rc<RefCell<Node>>> {
+    const MAX_NESTING_DEPTH: u8 = 8;
+
+    let mut results = Vec::new();
+    let mut i = 0;
+    let mut prev_ch: Option<char> = None;
+
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+
+        // 1. Backslash escape: skip markup/bracket character so it stays literal.
+        if ch == '\\' {
+            if let Some(next) = text[i + 1..].chars().next() {
+                if matches!(next, '*' | '/' | '_' | '+' | '~' | '=' | '[' | ']') {
+                    prev_ch = Some(next);
+                    i += 1 + next.len_utf8();
+                    continue;
+                }
+            }
+        }
+
+        // 2. Bracket links: `[[path]]` or `[[path][description]]`.
+        if allow_links && ch == '[' {
+            if let Some(link_end) = find_org_link_end(text, i) {
+                let link_slice = &text[i..link_end];
+                let inner = &text[i + 2..link_end - 2];
+                let mut link = Node::object(
+                    Object::Link,
+                    StandardProperties::new(base_byte + i, base_byte + link_end),
+                );
+                link.properties.set_string("raw-link", link_slice);
+                link.properties.set_string("format", "bracket");
+
+                let desc_children = if let Some(sep) = inner.find("][") {
+                    let path = &inner[..sep];
+                    let desc = &inner[sep + 2..];
+                    let desc_begin = base_byte + i + 2 + sep + 2;
+                    link.standard_properties.contents_begin = Some(desc_begin);
+                    link.standard_properties.contents_end = Some(desc_begin + desc.len());
+                    link.properties.set_string("path", path);
+                    link.properties.set_string("description", desc);
+                    set_link_type(&mut link, path);
+                    if depth < MAX_NESTING_DEPTH {
+                        parse_inline_objects_from_text(desc, desc_begin, false, depth + 1)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    link.properties.set_string("path", inner);
+                    set_link_type(&mut link, inner);
+                    Vec::new()
+                };
+
+                let link_rc = Rc::new(RefCell::new(link));
+                for child in desc_children {
+                    link_rc.borrow_mut().add_child(child);
+                }
+                results.push(link_rc);
+                prev_ch = Some(']');
+                i = link_end;
+                continue;
+            }
+        }
+
+        // 3. Emphasis markers: `=`, `~`, `*`, `/`, `_`, `+`.
+        if is_org_emphasis_marker(ch)
+            && is_org_pre(prev_ch)
+            && (is_verbatim_marker(ch) || depth < MAX_NESTING_DEPTH)
+        {
+            if let Some(close_idx) = find_org_emphasis_close(text, i, ch) {
+                let mlen = ch.len_utf8();
+                let content_start = i + mlen;
+                let inner = &text[content_start..close_idx];
+                let end_idx = close_idx + mlen;
+                let mut std_props = StandardProperties::new(base_byte + i, base_byte + end_idx);
+                std_props.contents_begin = Some(base_byte + content_start);
+                std_props.contents_end = Some(base_byte + close_idx);
+
+                let obj_rc = match ch {
+                    '=' => {
+                        let mut node = Node::object(Object::Verbatim, std_props);
+                        node.properties.set_string("value", inner);
+                        Rc::new(RefCell::new(node))
+                    }
+                    '~' => {
+                        let mut node = Node::object(Object::Code, std_props);
+                        node.properties.set_string("value", inner);
+                        Rc::new(RefCell::new(node))
+                    }
+                    '*' | '/' | '_' | '+' => {
+                        let obj = match ch {
+                            '*' => Object::Bold,
+                            '/' => Object::Italic,
+                            '_' => Object::Underline,
+                            '+' => Object::StrikeThrough,
+                            _ => unreachable!(),
+                        };
+                        let mut node = Node::object(obj, std_props);
+                        node.properties.set_string("content", inner);
+                        let node_rc = Rc::new(RefCell::new(node));
+                        for child in parse_inline_objects_from_text(
+                            inner,
+                            base_byte + content_start,
+                            allow_links,
+                            depth + 1,
+                        ) {
+                            node_rc.borrow_mut().add_child(child);
+                        }
+                        node_rc
+                    }
+                    _ => unreachable!(),
+                };
+
+                results.push(obj_rc);
+                prev_ch = Some(ch);
+                i = end_idx;
+                continue;
+            }
+        }
+
+        prev_ch = Some(ch);
+        i += ch.len_utf8();
+    }
+
+    results
 }
 
 #[cfg(test)]
